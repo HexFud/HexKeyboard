@@ -1,5 +1,14 @@
 /*
- * Concorso - XIAO RP2040 firmware  (v2: 60 LED effects + new OLED graphics)
+ * HexPad (Concorso) - XIAO RP2040 firmware  (v4: USB keyboard / macropad + 81 LED effects)
+ *
+ * USB KEYBOARD: the 9 keys now TYPE on the PC (the board is a USB HID keyboard
+ * + serial port). Arduino IDE: Tools > USB Stack must be "Pico SDK" (default).
+ *   - 4 layers (Edit / Media / Numpad / F-keys), edit the KEYMAP table below
+ *   - the dial = volume (layer 3: arrow keys, layer 4: F22/F23)
+ *   - change layer / dial function / typing on-off in the settings page 2/2
+ *   - key 9 (bottom right) types on RELEASE (a long press opens the settings)
+ *   - media keys use USB HID when the core supports it, otherwise the PC
+ *     bridge (concorso_pc.py) presses them (MEDIA|code|1/0 on the serial port)
  *
  * Hardware from concorso.kicad_sch:
  *   OLED SSD1306 128x32 I2C: D4/SDA, D5/SCL
@@ -46,6 +55,72 @@
 #define HAS_EEPROM 0
 #endif
 
+#if __has_include(<Keyboard.h>)
+#include <Keyboard.h>
+#define HAS_HID 1
+#else
+#define HAS_HID 0
+#endif
+
+#define KEYBOARD_LAYOUT_IT 0       // 1 = type with the Italian layout (needs KeyboardLayout_it_IT)
+#define LAYER_COUNT 4
+
+// key codes (Arduino Keyboard API) in case the core does not define them
+#ifndef KEY_LEFT_CTRL
+#define KEY_LEFT_CTRL 0x80
+#endif
+#ifndef KEY_LEFT_SHIFT
+#define KEY_LEFT_SHIFT 0x81
+#endif
+#ifndef KEY_LEFT_ALT
+#define KEY_LEFT_ALT 0x82
+#endif
+#ifndef KEY_LEFT_GUI
+#define KEY_LEFT_GUI 0x83
+#endif
+#ifndef KEY_TAB
+#define KEY_TAB 0xB3
+#endif
+#ifndef KEY_UP_ARROW
+#define KEY_UP_ARROW 0xDA
+#endif
+#ifndef KEY_DOWN_ARROW
+#define KEY_DOWN_ARROW 0xD9
+#endif
+#ifndef KEY_F13
+#define KEY_F13 0xF0
+#endif
+#ifndef KEY_F14
+#define KEY_F14 0xF1
+#endif
+#ifndef KEY_F15
+#define KEY_F15 0xF2
+#endif
+#ifndef KEY_F16
+#define KEY_F16 0xF3
+#endif
+#ifndef KEY_F17
+#define KEY_F17 0xF4
+#endif
+#ifndef KEY_F18
+#define KEY_F18 0xF5
+#endif
+#ifndef KEY_F19
+#define KEY_F19 0xF6
+#endif
+#ifndef KEY_F20
+#define KEY_F20 0xF7
+#endif
+#ifndef KEY_F21
+#define KEY_F21 0xF8
+#endif
+#ifndef KEY_F22
+#define KEY_F22 0xF9
+#endif
+#ifndef KEY_F23
+#define KEY_F23 0xFA
+#endif
+
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 32
 #define OLED_RESET -1
@@ -81,17 +156,27 @@ struct Effect {
   bool autoOk;  // part of the AUTO cycle (key-reactive effects are not)
 };
 
+struct Star {  // OLED starfield screensaver (must be declared before any function using it)
+  uint8_t angle;
+  uint16_t r;  // distance from the centre, 1/16 px
+};
+
+enum : uint8_t { ACT_NONE, ACT_KEY, ACT_MEDIA, ACT_TEXT };
+
+struct Action {  // what a key / the dial does on the PC
+  uint8_t type;
+  uint8_t mods;       // PMOD_* bit mask (ACT_KEY)
+  uint16_t key;       // Arduino key code (ACT_KEY) or HID consumer usage (ACT_MEDIA)
+  const char *text;   // ACT_TEXT: string typed on press
+  const char *label;  // shown on the OLED when used
+};
+
 struct Ripple {
   bool active;
   int16_t cx, cy;       // centre, 128 units = one LED pitch
   uint32_t start;
   CRGB color;
   uint16_t speed, life;  // units/second, milliseconds
-};
-
-struct Star {
-  uint8_t angle;
-  uint16_t r;  // distance from the centre, 1/16 px
 };
 
 // --------------------------------------------------------------- settings
@@ -169,6 +254,18 @@ uint32_t calLastInput = 0;
 uint32_t calDoneUntil = 0;
 const char *calDoneMsg = "MAP SAVED";
 const char *calDoneSub = "Keys + LEDs mapped";
+
+// macropad state
+uint8_t padLayer = 0;
+uint8_t encMode = 0;             // 0 = dial is a volume knob, 1 = dial changes the LED effect
+uint8_t hidEnabled = 1;          // typing on/off
+uint16_t padPress = 0;           // key presses / releases waiting to be typed (cell space)
+uint16_t padRelease = 0;
+bool key8Pending = false;        // key 9 types on release (long press = settings)
+const Action *heldAction[9] = {};
+const char *toastLabel = "";
+uint32_t toastUntil = 0;
+uint8_t settingsPage = 0;        // 0 = LED look, 1 = pad (layer / dial / typing / effect)
 
 // ---------------------------------------------------------- effect engine
 uint32_t fxTime = 0;   // effect clock (ms, scaled by the speed setting)
@@ -1181,6 +1278,7 @@ struct SavedBlob {
   Settings s;
   uint8_t keyCell[9];
   uint8_t ledOfCell[9];
+  uint8_t layer, encMode, hid;  // appended: older saves stay compatible
 };
 
 bool validPerm(const uint8_t *m) {
@@ -1206,6 +1304,9 @@ void loadSettings() {
       memcpy(keyCell, b.keyCell, 9);
       memcpy(ledOfCell, b.ledOfCell, 9);
     }
+    if (b.layer < LAYER_COUNT) padLayer = b.layer;
+    if (b.encMode <= 1) encMode = b.encMode;
+    if (b.hid <= 1) hidEnabled = b.hid;
   }
 #endif
 }
@@ -1217,6 +1318,9 @@ void saveSettings() {
   b.s = settings;
   memcpy(b.keyCell, keyCell, 9);
   memcpy(b.ledOfCell, ledOfCell, 9);
+  b.layer = padLayer;
+  b.encMode = encMode;
+  b.hid = hidEnabled;
   EEPROM.put(0, b);
   EEPROM.commit();
 #endif
@@ -1236,6 +1340,246 @@ void initPalettes() {
   palettes[PAL_ICE] = CRGBPalette16(CRGB(0, 10, 60), CRGB(0, 90, 200), CRGB(120, 220, 255), CRGB(255, 255, 255));
   palettes[PAL_AURORA] = CRGBPalette16(CRGB(0, 40, 20), CRGB(0, 230, 110), CRGB(0, 110, 220), CRGB(150, 40, 230));
   palettes[PAL_CANDY] = CRGBPalette16(CRGB(255, 60, 150), CRGB(255, 170, 200), CRGB(90, 220, 255), CRGB(190, 120, 255));
+}
+
+// ============================================================ USB keyboard
+#define PMOD_CTRL 1
+#define PMOD_SHIFT 2
+#define PMOD_ALT 4
+#define PMOD_GUI 8
+
+// HID consumer usages (media keys)
+#define MEDIA_PLAY 0xCD
+#define MEDIA_NEXT 0xB5
+#define MEDIA_PREV 0xB6
+#define MEDIA_STOP 0xB7
+#define MEDIA_MUTE 0xE2
+#define MEDIA_VOLUP 0xE9
+#define MEDIA_VOLDOWN 0xEA
+
+#define A_NONE {ACT_NONE, 0, 0, nullptr, ""}
+#define A_KEY(k, lbl) {ACT_KEY, 0, (k), nullptr, lbl}
+#define A_COMBO(m, k, lbl) {ACT_KEY, (m), (k), nullptr, lbl}
+#define A_MEDIA(c, lbl) {ACT_MEDIA, 0, (c), nullptr, lbl}
+#define A_TEXT(t, lbl) {ACT_TEXT, 0, 0, (t), lbl}
+
+const char *const LAYER_NAMES[LAYER_COUNT] = {"Edit", "Media", "Numpad", "F-keys"};
+
+// KEYMAP[layer][cell]  -  cells are in reading order (top-left first).  EDIT HERE.
+const Action KEYMAP[LAYER_COUNT][9] = {
+  {  // layer 1: Edit
+    A_COMBO(PMOD_CTRL, 'c', "Copy"), A_COMBO(PMOD_CTRL, 'v', "Paste"), A_COMBO(PMOD_CTRL, 'x', "Cut"),
+    A_COMBO(PMOD_CTRL, 'z', "Undo"), A_COMBO(PMOD_CTRL, 'y', "Redo"), A_COMBO(PMOD_CTRL, 's', "Save"),
+    A_COMBO(PMOD_CTRL, 'a', "Select all"), A_COMBO(PMOD_CTRL, 'f', "Find"), A_COMBO(PMOD_GUI | PMOD_SHIFT, 's', "Snip")
+  },
+  {  // layer 2: Media
+    A_MEDIA(MEDIA_PREV, "Prev"), A_MEDIA(MEDIA_PLAY, "Play/Pause"), A_MEDIA(MEDIA_NEXT, "Next"),
+    A_MEDIA(MEDIA_VOLDOWN, "Vol -"), A_MEDIA(MEDIA_MUTE, "Mute"), A_MEDIA(MEDIA_VOLUP, "Vol +"),
+    A_COMBO(PMOD_GUI, 'd', "Desktop"), A_COMBO(PMOD_GUI, 'e', "Explorer"), A_COMBO(PMOD_ALT, KEY_TAB, "Alt+Tab")
+  },
+  {  // layer 3: Numpad
+    A_KEY('7', "7"), A_KEY('8', "8"), A_KEY('9', "9"),
+    A_KEY('4', "4"), A_KEY('5', "5"), A_KEY('6', "6"),
+    A_KEY('1', "1"), A_KEY('2', "2"), A_KEY('3', "3")
+  },
+  {  // layer 4: F13-F21 (bind them to anything with AutoHotkey / PowerToys)
+    A_KEY(KEY_F13, "F13"), A_KEY(KEY_F14, "F14"), A_KEY(KEY_F15, "F15"),
+    A_KEY(KEY_F16, "F16"), A_KEY(KEY_F17, "F17"), A_KEY(KEY_F18, "F18"),
+    A_KEY(KEY_F19, "F19"), A_KEY(KEY_F20, "F20"), A_KEY(KEY_F21, "F21")
+  }
+};
+
+// ENC_KEYMAP[layer][0 = clockwise, 1 = counter-clockwise]
+const Action ENC_KEYMAP[LAYER_COUNT][2] = {
+  {A_MEDIA(MEDIA_VOLUP, "Vol +"), A_MEDIA(MEDIA_VOLDOWN, "Vol -")},
+  {A_MEDIA(MEDIA_VOLUP, "Vol +"), A_MEDIA(MEDIA_VOLDOWN, "Vol -")},
+  {A_KEY(KEY_DOWN_ARROW, "Down"), A_KEY(KEY_UP_ARROW, "Up")},
+  {A_KEY(KEY_F22, "F22"), A_KEY(KEY_F23, "F23")}
+};
+
+#if HAS_HID
+// Not every core has consumer (media) keys in its Keyboard class: detect it at compile time.
+template <typename T>
+auto consumerPressImpl(T &kb, uint16_t c, int) -> decltype(kb.consumerPress(c), bool()) {
+  kb.consumerPress(c);
+  return true;
+}
+template <typename T>
+bool consumerPressImpl(T &, uint16_t, ...) {
+  return false;
+}
+template <typename T>
+auto consumerReleaseImpl(T &kb, uint16_t, int) -> decltype(kb.consumerRelease(), bool()) {
+  kb.consumerRelease();
+  return true;
+}
+template <typename T>
+auto consumerReleaseImpl(T &kb, uint16_t c, long) -> decltype(kb.consumerRelease(c), bool()) {
+  kb.consumerRelease(c);
+  return true;
+}
+template <typename T>
+bool consumerReleaseImpl(T &, uint16_t, ...) {
+  return false;
+}
+#endif
+
+void mediaPress(uint16_t code) {
+#if HAS_HID
+  if (consumerPressImpl(Keyboard, code, 0)) {
+    return;
+  }
+#endif
+  if (pcOnline()) {  // fallback: the PC bridge presses the media key
+    Serial.print("MEDIA|");
+    Serial.print(code);
+    Serial.print("|1\n");
+  }
+}
+
+void mediaRelease(uint16_t code) {
+#if HAS_HID
+  if (consumerReleaseImpl(Keyboard, code, 0)) {
+    return;
+  }
+#endif
+  if (pcOnline()) {
+    Serial.print("MEDIA|");
+    Serial.print(code);
+    Serial.print("|0\n");
+  }
+}
+
+void executePress(const Action &a) {
+  switch (a.type) {
+    case ACT_KEY:
+#if HAS_HID
+      if (a.mods & PMOD_CTRL) Keyboard.press(KEY_LEFT_CTRL);
+      if (a.mods & PMOD_SHIFT) Keyboard.press(KEY_LEFT_SHIFT);
+      if (a.mods & PMOD_ALT) Keyboard.press(KEY_LEFT_ALT);
+      if (a.mods & PMOD_GUI) Keyboard.press(KEY_LEFT_GUI);
+      if (a.key) Keyboard.press((uint8_t)a.key);
+#endif
+      break;
+    case ACT_MEDIA:
+      mediaPress(a.key);
+      break;
+    case ACT_TEXT:
+#if HAS_HID
+      if (a.text) Keyboard.print(a.text);
+#endif
+      break;
+    default:
+      break;
+  }
+}
+
+void executeRelease(const Action &a) {
+  switch (a.type) {
+    case ACT_KEY:
+#if HAS_HID
+      if (a.key) Keyboard.release((uint8_t)a.key);
+      if (a.mods & PMOD_GUI) Keyboard.release(KEY_LEFT_GUI);
+      if (a.mods & PMOD_ALT) Keyboard.release(KEY_LEFT_ALT);
+      if (a.mods & PMOD_SHIFT) Keyboard.release(KEY_LEFT_SHIFT);
+      if (a.mods & PMOD_CTRL) Keyboard.release(KEY_LEFT_CTRL);
+#endif
+      break;
+    case ACT_MEDIA:
+      mediaRelease(a.key);
+      break;
+    default:
+      break;
+  }
+}
+
+void showToast(const char *label) {
+  if (label && label[0]) {
+    toastLabel = label;
+    toastUntil = millis() + 700;
+  }
+}
+
+void padReleaseAll() {
+  for (uint8_t k = 0; k < 9; ++k) {
+    if (heldAction[k]) {
+      executeRelease(*heldAction[k]);
+      heldAction[k] = nullptr;
+    }
+  }
+#if HAS_HID
+  Keyboard.releaseAll();
+#endif
+  key8Pending = false;
+}
+
+void padKeyDown(uint8_t k) {
+  if (!hidEnabled) {
+    return;
+  }
+  const Action &a = KEYMAP[padLayer][k];
+  if (a.type == ACT_NONE) {
+    return;
+  }
+  if (heldAction[k]) {
+    executeRelease(*heldAction[k]);
+  }
+  heldAction[k] = &a;
+  executePress(a);
+  showToast(a.label);
+}
+
+void padKeyUp(uint8_t k) {
+  if (heldAction[k]) {
+    executeRelease(*heldAction[k]);
+    heldAction[k] = nullptr;
+  }
+}
+
+void handlePad() {
+  const uint16_t pr = padPress;
+  const uint16_t rl = padRelease;
+  padPress = 0;
+  padRelease = 0;
+  for (uint8_t k = 0; k < 9; ++k) {
+    if (pr & (1u << k)) {
+      if (k == 8) {
+        key8Pending = true;  // may turn into a long press -> settings
+      } else {
+        padKeyDown(k);
+      }
+    }
+    if (rl & (1u << k)) {
+      if (k == 8) {
+        if (key8Pending) {
+          key8Pending = false;
+          padKeyDown(8);
+          delay(10);
+          padKeyUp(8);
+        }
+      } else {
+        padKeyUp(k);
+      }
+    }
+  }
+}
+
+void padEncoder(int16_t steps) {
+  if (!hidEnabled) {
+    return;
+  }
+  int16_t n = abs(steps);
+  if (n > 6) {
+    n = 6;
+  }
+  const Action &a = ENC_KEYMAP[padLayer][steps > 0 ? 0 : 1];
+  for (int16_t i = 0; i < n; ++i) {
+    executePress(a);
+    delay(8);
+    executeRelease(a);
+    delay(4);
+  }
+  showToast(a.label);
 }
 
 // ========================================================== calibration
@@ -1258,6 +1602,9 @@ void startCalibration() {
   calKeyUsed = 0;
   calCellUsed = 0;
   calWaitRelease = true;  // ignore a key that is still held (e.g. boot trigger)
+  padReleaseAll();
+  padPress = 0;
+  padRelease = 0;
   calLastInput = millis();
   settingsMode = false;
   keyEvents = 0;
@@ -1515,13 +1862,18 @@ void handleEncoder(uint32_t now) {
       cancelCalibration();
       return;
     }
+    lastActivity = now;
+    if (!settingsMode && !encMode) {  // normal use: the dial is a volume knob (see ENC_KEYMAP)
+      padEncoder(steps);
+      return;
+    }
     int16_t e = ((int16_t)settings.effect + steps) % EFFECT_COUNT;
     if (e < 0) {
       e += EFFECT_COUNT;
     }
     lastActivity = now;
     menuDir = steps > 0 ? 1 : -1;
-    setEffect(e, 2500);
+    setEffect(e, settingsMode ? 0 : 2500);
   }
 }
 
@@ -1558,9 +1910,15 @@ void scanKeys(uint32_t now) {
             settingsKeyEvents |= (1u << cell);
           } else {
             keyEvents |= (1u << cell);
+            padPress |= (1u << cell);
           }
-        } else if (cell == 8) {
-          longPressHandled = false;
+        } else {
+          if (!calPhase && !settingsMode) {
+            padRelease |= (1u << cell);
+          }
+          if (cell == 8) {
+            longPressHandled = false;
+          }
         }
       }
     }
@@ -1571,6 +1929,26 @@ void scanKeys(uint32_t now) {
 }
 
 void applySettingKey(uint8_t k) {
+  if (settingsPage == 1) {  // page 2/2: layer, dial, typing, effect
+    switch (k) {
+      case 0: padLayer = (padLayer + LAYER_COUNT - 1) % LAYER_COUNT; padReleaseAll(); break;
+      case 1: padLayer = (padLayer + 1) % LAYER_COUNT; padReleaseAll(); break;
+      case 2: encMode = encMode ? 0 : 1; break;
+      case 3: setEffect((settings.effect + EFFECT_COUNT - 1) % EFFECT_COUNT, 0); break;
+      case 4: setEffect((settings.effect + 1) % EFFECT_COUNT, 0); break;
+      case 5:
+        hidEnabled = hidEnabled ? 0 : 1;
+        if (!hidEnabled) padReleaseAll();
+        break;
+      case 8:
+        settingsMode = false;
+        longPressHandled = true;  // key is still down: do not re-enter
+        break;
+      default: break;
+    }
+    markDirty();
+    return;
+  }
   switch (k) {
     case 0: if (settings.speed > 0) --settings.speed; break;
     case 1: if (settings.speed < SPEED_LEVELS - 1) ++settings.speed; break;
@@ -1581,8 +1959,7 @@ void applySettingKey(uint8_t k) {
     case 6: settings.hue -= 8; break;
     case 7: settings.hue += 8; break;
     case 8:
-      settingsMode = false;
-      longPressHandled = true;  // key is still down: do not re-enter
+      settingsPage = 1;  // next page
       break;
   }
   FastLED.setBrightness(BRIGHT_LEVELS[settings.bright]);
@@ -1597,10 +1974,14 @@ void handleKeys(uint32_t now) {
     if (keyDown[8] && !longPressHandled && now - keyDownSince[8] >= 700) {
       longPressHandled = true;
       settingsMode = true;
+      settingsPage = 0;
       settingsUntil = now + 20000;
       keyEvents = 0;
       settingsKeyEvents = 0;
       lastRepeat = now;
+      padPress = 0;
+      padRelease = 0;
+      padReleaseAll();  // nothing may stay pressed on the PC
     }
     return;
   }
@@ -1620,6 +2001,9 @@ void handleKeys(uint32_t now) {
     static const uint8_t repeatKeys[] = {0, 1, 3, 4, 6, 7};
     for (uint8_t i = 0; i < sizeof(repeatKeys); ++i) {
       const uint8_t k = repeatKeys[i];
+      if (settingsPage == 1 && k != 3 && k != 4) {
+        continue;  // on the pad page only the effect keys repeat
+      }
       if (keyDown[k] && now - keyDownSince[k] >= 450) {
         applySettingKey(k);
         settingsUntil = now + 20000;
@@ -1955,7 +2339,7 @@ void drawEffectMenu(uint32_t now) {
     display.setCursor(slide, 14);
   }
   display.print(name);
-  display.setTextSize(1); 
+  display.setTextSize(1);
 
   // position slider
   display.drawRoundRect(0, 27, 91, 5, 2, SSD1306_WHITE);
@@ -1976,7 +2360,7 @@ void drawSettingsValue(int16_t y, const char *text) {
   display.print(text);
 }
 
-void drawSettings(uint32_t now) {
+void drawSettingsLed(uint32_t now) {
   (void)now;
   char buf[12];
   display.setTextSize(1);
@@ -2012,6 +2396,52 @@ void drawSettings(uint32_t now) {
   display.setCursor(100, 24);
   display.print("AUTO");
   display.setTextColor(SSD1306_WHITE);
+}
+
+void drawSettingsPad(uint32_t now) {
+  (void)now;
+  char buf[40];
+  display.setTextSize(1);
+  snprintf(buf, sizeof(buf), "Layer %u/%u %s", padLayer + 1, LAYER_COUNT, LAYER_NAMES[padLayer]);
+  display.setCursor(0, 0);
+  display.print(buf);
+  display.setCursor(0, 8);
+  display.print("Dial: ");
+  display.print(encMode ? "Effects" : "Volume");
+  display.setCursor(0, 16);
+#if HAS_HID
+  display.print("Typing: ");
+  display.print(hidEnabled ? "ON" : "OFF");
+#else
+  display.print("No USB HID core!");
+#endif
+  snprintf(buf, sizeof(buf), "FX %u/%u %s", settings.effect + 1, EFFECT_COUNT, EFFECTS[settings.effect].name);
+  buf[21] = '\0';
+  display.setCursor(0, 24);
+  display.print(buf);
+}
+
+void drawSettings(uint32_t now) {
+  if (settingsPage == 1) {
+    drawSettingsPad(now);
+  } else {
+    drawSettingsLed(now);
+  }
+}
+
+void drawToast() {
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("L");
+  display.print(padLayer + 1);
+  display.print(" ");
+  display.print(LAYER_NAMES[padLayer]);
+  const size_t n = strlen(toastLabel);
+  const bool big = n <= 10;
+  display.setTextSize(big ? 2 : 1);
+  display.setCursor((SCREEN_WIDTH - (int16_t)n * (big ? 12 : 6)) / 2, big ? 13 : 18);
+  display.print(toastLabel);
+  display.setTextSize(1);
 }
 
 void drawCalibration(uint32_t now) {
@@ -2077,6 +2507,8 @@ void drawDisplay(uint32_t now) {
     drawCalibrationDone();
   } else if (settingsMode) {
     drawSettings(now);
+  } else if (now < toastUntil) {
+    drawToast();
   } else if (now < menuVisibleUntil) {
     drawEffectMenu(now);
   } else {
@@ -2139,6 +2571,13 @@ bool anyKeyHeldRaw() {
 // ============================================================ setup/loop
 void setup() {
   Serial.begin(115200);
+#if HAS_HID
+#if KEYBOARD_LAYOUT_IT
+  Keyboard.begin(KeyboardLayout_it_IT);
+#else
+  Keyboard.begin();
+#endif
+#endif
   for (uint8_t col = 0; col < 3; ++col) {
     pinMode(COL_PINS[col], INPUT_PULLDOWN);
   }
@@ -2182,6 +2621,7 @@ void loop() {
   scanKeys(now);
   handleCalibration(now);
   handleKeys(now);
+  handlePad();
   tickSong(now);
   handleAutoCycle(now);
 
